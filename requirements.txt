@@ -1,0 +1,14 @@
+# CPU-only PyTorch wheels (smaller, no CUDA download).
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+# Windows: newer torch wheels link against VCRUNTIME140_THREADS.dll (VC++ redist
+# 14.40+) and transformers 5.x requires torch>=2.6, so pin the tested pair.
+torch>=2.2,<2.7 ; sys_platform == "win32"
+transformers>=4.40,<5 ; sys_platform == "win32"
+
+# Linux / macOS / Streamlit Cloud: use current releases.
+torch>=2.2 ; sys_platform != "win32"
+transformers>=4.40 ; sys_platform != "win32"
+
+sentencepiece>=0.1.99
+streamlit>=1.30
