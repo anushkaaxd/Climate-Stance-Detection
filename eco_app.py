@@ -1,37 +1,51 @@
 import io,time
-from urllib.request import Request,urlopen
-import json
 import pandas as pd
 import streamlit as st
-import requests
 
-BASE='http://127.0.0.1:7860'
 LABELS=['favour','against','neutral']
 def normalize(x):
     return {'0':'favour','1':'neutral','2':'against','favor':'favour','favour':'favour','in_favour':'favour','against':'against','none':'neutral','neutral':'neutral'}.get(str(x).strip().lower())
-def call(method,path,**kwargs):
-    r=requests.request(method,BASE+path,timeout=60,**kwargs); r.raise_for_status(); return r
-
 def predict(texts, status):
-    data=pd.DataFrame({'Id':range(1,len(texts)+1),'text':texts})
-    h=call('GET','/health').json()
-    if h['models']!='ready': raise RuntimeError('Backend models not ready: '+str(h.get('models_error') or h['models']))
-    upload=call('POST','/inspect',files={'file':('input.csv',data.to_csv(index=False).encode('utf-8'),'text/csv')}).json()
-    job=call('POST','/jobs',json={'upload_id':upload['upload_id'],'comment_col':'text','id_col':'Id','confirm_no_labels':True,'output_style':'numeric'}).json()
-    jid=job['id']; start=time.monotonic()
-    while time.monotonic()-start<900:
-        job=call('GET',f'/jobs/{jid}').json()
-        status.update(label='Processing comments…')
-        if job['status']=='error': raise RuntimeError(job.get('error'))
-        if job['status']=='done': break
-        time.sleep(1)
-    else: raise TimeoutError('Backend job did not finish within 15 minutes')
-    result=call('GET',f'/jobs/{jid}/results').json()['results']
-    out=pd.read_csv(io.BytesIO(call('GET',f"/jobs/{jid}/files/{result['output_file']}").content),dtype=str)
-    if out.Id.duplicated().any() or set(out.Id)!=set(data.Id.astype(str)): raise ValueError('Prediction IDs do not match input')
-    pred=out.set_index('Id').loc[data.Id.astype(str),'label'].map(normalize).tolist()
-    if any(x is None for x in pred): raise ValueError('Unknown prediction label')
-    return pred,result,job
+    import os, threading
+    from huggingface_hub import snapshot_download
+    from src.config import path, LABELS as model_labels
+    from src.pipeline import (rows_from_texts, needed_components, check_model_files,
+        load_models, run_pipeline, final_prediction, TransformerComponent)
+    import numpy as np
+    import torch
+    start=time.monotonic()
+    components=needed_components('transformers', use_llm=False)
+    with inference_lock():
+        torch.set_num_threads(2)
+        if check_model_files(components, True):
+            status.update(label='Downloading trained weights…')
+            snapshot_download(repo_id='harshit126/ecoconsensus-weights', local_dir=path('finetuned'),
+                allow_patterns=['muril_lora/*','indicbert_lora/*','baselines/*','meta/*'])
+        models=load_models(components, need_meta=True)
+        rows=rows_from_texts(texts)
+        def sequential(names, df, device, log):
+            out={}
+            valid=~df['empty'].to_numpy(dtype=bool)
+            for name in names:
+                status.update(label=f'Running {name}…')
+                probs=np.full((len(df),3),np.nan,dtype=np.float32)
+                if valid.any():
+                    comp=TransformerComponent(name, 'cpu', batch_size=4)
+                    try:
+                        probs[valid]=comp.predict_proba(df.loc[valid,'claim'].tolist(),df.loc[valid,'comment'].tolist())
+                    finally:
+                        comp.unload()
+                out[name]=probs
+            return out
+        res=run_pipeline(rows, models, components, device='cpu', transformer_fn=sequential)
+        ids,_=final_prediction(res,'transformers')
+        pred=[model_labels[int(i)] for i in ids]
+    return pred,{}, {'elapsed':round(time.monotonic()-start,2)}
+
+@st.cache_resource
+def inference_lock():
+    import threading
+    return threading.Lock()
 
 def evaluate(gold,pred):
     pairs=[(normalize(a),b) for a,b in zip(gold,pred) if normalize(a) is not None]
